@@ -188,7 +188,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             ))
             fullscreen.visibility = View.VISIBLE
-            setImmersive(true)
+            setFullscreenMode(true)
         }
 
         override fun onHideCustomView() {
@@ -443,11 +443,11 @@ class MainActivity : Activity() {
         customCallback?.onCustomViewHidden()
         customView = null
         customCallback = null
-        setImmersive(false)
+        setFullscreenMode(false)
     }
 
     @Suppress("DEPRECATION")
-    private fun setImmersive(on: Boolean) {
+    private fun setFullscreenMode(on: Boolean) {
         window.decorView.systemUiVisibility = if (on) {
             View.SYSTEM_UI_FLAG_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
