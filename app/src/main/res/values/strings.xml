@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ডাউনলোড ম্যানেজার</string>
+    <string name="tagline">সরাসরি লিংক থেকে সহজ ডাউনলোড</string>
+    <string name="hint_url">ডাউনলোড লিংক এখানে দিন (https://...)</string>
+    <string name="hint_name">ফাইলের নাম (না দিলে নিজে ঠিক হবে)</string>
+    <string name="btn_paste">পেস্ট</string>
+    <string name="btn_start">ডাউনলোড শুরু করুন</string>
+    <string name="list_title">আমার ডাউনলোড</string>
+    <string name="empty_list">এখনো কোনো ডাউনলোড নেই।\nউপরে লিংক দিয়ে শুরু করুন।</string>
+</resources>
