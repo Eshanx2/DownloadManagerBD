@@ -1,104 +1,285 @@
 package com.eshan.dlmanager
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.DownloadManager
-import android.content.ActivityNotFoundException
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.os.Handler
-import android.os.Looper
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
 import android.webkit.URLUtil
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import java.util.Locale
-
-data class DlItem(
-    val id: Long,
-    val name: String,
-    val status: Int,
-    val done: Long,
-    val total: Long,
-    val url: String
-)
+import java.io.ByteArrayInputStream
 
 class MainActivity : Activity() {
 
-    private lateinit var dm: DownloadManager
-    private lateinit var etUrl: EditText
-    private lateinit var etName: EditText
-    private lateinit var listView: ListView
-    private lateinit var tvEmpty: TextView
-    private lateinit var adapter: ItemAdapter
+    private class Tab(val web: WebView, val incognito: Boolean) {
+        var title: String = "নতুন ট্যাব"
+        var url: String = ""
+    }
 
-    private val items = ArrayList<DlItem>()
-    private val handler = Handler(Looper.getMainLooper())
-    private val prefs by lazy { getSharedPreferences("downloads", Context.MODE_PRIVATE) }
+    private val tabs = ArrayList<Tab>()
+    private var current = 0
 
-    // এই সাইটগুলো থেকে ডাউনলোড সমর্থিত নয় (তাদের শর্ত ও কপিরাইটের কারণে)
-    private val blockedHosts = listOf(
-        "youtube.com", "youtu.be", "facebook.com", "fb.watch", "fb.com",
-        "instagram.com", "tiktok.com", "twitter.com", "x.com"
+    private lateinit var etAddress: EditText
+    private lateinit var progressBar: ProgressBar
+    private lateinit var container: FrameLayout
+    private lateinit var fullscreen: FrameLayout
+    private lateinit var btnTabs: Button
+
+    private var customView: View? = null
+    private var customCallback: WebChromeClient.CustomViewCallback? = null
+
+    @Volatile
+    private var adblockOn = true
+    private var nightOn = false
+    private var desktopOn = false
+
+    private val desktopUa =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+    // বিজ্ঞাপন দেখানো সার্ভার, এগুলোর অনুরোধ আটকে দেওয়া হয়
+    private val adHosts = listOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "adservice.google.com", "adnxs.com", "taboola.com", "outbrain.com",
+        "popads.net", "propellerads.com", "adsterra.com", "exoclick.com",
+        "pubmatic.com", "rubiconproject.com", "criteo.com", "amazon-adsystem.com",
+        "moatads.com", "adsafeprotected.com", "mgid.com", "revcontent.com",
+        "popcash.net", "hilltopads.net", "adcash.com", "trafficjunky.net",
+        "clickadu.com", "onclickads.net"
     )
 
-    private val refresher = object : Runnable {
-        override fun run() {
-            refresh()
-            handler.postDelayed(this, 1000)
+    private val nightOnJs = """
+        (function(){
+          var s=document.getElementById('__night');
+          if(!s){
+            s=document.createElement('style');
+            s.id='__night';
+            s.innerHTML='html{filter:invert(1) hue-rotate(180deg)!important;background:#fff} img,video,picture,canvas,iframe{filter:invert(1) hue-rotate(180deg)!important}';
+            (document.head||document.documentElement).appendChild(s);
+          }
+        })();
+    """.trimIndent()
+
+    private val nightOffJs = """
+        (function(){
+          var s=document.getElementById('__night');
+          if(s){s.parentNode.removeChild(s);}
+        })();
+    """.trimIndent()
+
+    // ---------- ব্রাউজারের ক্লায়েন্ট ----------
+
+    private val webClient = object : WebViewClient() {
+
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val u = request?.url ?: return false
+            val scheme = u.scheme?.lowercase() ?: return false
+            if (scheme == "http" || scheme == "https") return false
+            if (scheme == "javascript" || scheme == "about" || scheme == "data" || scheme == "blob") return false
+            if (scheme == "tel" || scheme == "mailto" || scheme == "sms" || scheme == "whatsapp") {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, u))
+                } catch (e: Exception) {
+                    toast("এই লিংক খোলার মতো অ্যাপ নেই")
+                }
+            }
+            return true
+        }
+
+        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            if (adblockOn) {
+                val host = request?.url?.host?.lowercase() ?: return null
+                if (adHosts.any { host == it || host.endsWith(".$it") }) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+            }
+            return null
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            val tab = tabOf(view) ?: return
+            if (url != null && url.startsWith("http") && !isHome(url)) tab.url = url
+            if (tab === tabs[current]) {
+                updateAddress(tab)
+                progressBar.progress = 0
+                progressBar.visibility = View.VISIBLE
+            }
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            val tab = tabOf(view) ?: return
+            val u = url ?: ""
+            if (isHome(u)) {
+                tab.url = ""
+                tab.title = "নতুন ট্যাব"
+            } else if (u.startsWith("http")) {
+                tab.url = u
+                val t = view?.title
+                if (!t.isNullOrBlank()) tab.title = t
+                if (!tab.incognito) Store.addHistory(this@MainActivity, tab.title, u)
+            }
+            if (nightOn && view != null) applyNight(view, true)
+            if (tab === tabs[current]) {
+                updateAddress(tab)
+                progressBar.visibility = View.GONE
+            }
+        }
+
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+            if (request?.isForMainFrame == true) {
+                view?.loadDataWithBaseURL(null, StartPage.ERROR_HTML, "text/html", "utf-8", null)
+            }
         }
     }
+
+    private val chromeClient = object : WebChromeClient() {
+
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            val tab = tabOf(view) ?: return
+            if (tab === tabs[current]) {
+                progressBar.progress = newProgress
+                progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+            }
+        }
+
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+            val tab = tabOf(view) ?: return
+            if (!title.isNullOrBlank() && !isHome(view?.url ?: "") && !title.startsWith("data:")) {
+                tab.title = title
+            }
+        }
+
+        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+            if (view == null) return
+            if (customView != null) {
+                callback?.onCustomViewHidden()
+                return
+            }
+            customView = view
+            customCallback = callback
+            fullscreen.addView(view, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            fullscreen.visibility = View.VISIBLE
+            setImmersive(true)
+        }
+
+        override fun onHideCustomView() {
+            hideCustomView()
+        }
+    }
+
+    // ---------- জীবনচক্র ----------
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        etUrl = findViewById(R.id.etUrl)
-        etName = findViewById(R.id.etName)
-        listView = findViewById(R.id.listDownloads)
-        tvEmpty = findViewById(R.id.tvEmpty)
+        etAddress = findViewById(R.id.etAddress)
+        progressBar = findViewById(R.id.progressTop)
+        container = findViewById(R.id.webContainer)
+        fullscreen = findViewById(R.id.fullscreenContainer)
+        btnTabs = findViewById(R.id.btnTabs)
 
-        adapter = ItemAdapter()
-        listView.adapter = adapter
-        listView.setOnItemClickListener { _, _, pos, _ -> showActions(items[pos]) }
+        adblockOn = Store.getBool(this, "adblock", true)
+        nightOn = Store.getBool(this, "night", false)
+        desktopOn = Store.getBool(this, "desktop", false)
 
-        findViewById<Button>(R.id.btnPaste).setOnClickListener { pasteFromClipboard() }
-        findViewById<Button>(R.id.btnStart).setOnClickListener {
-            startDownload(etUrl.text.toString(), etName.text.toString())
+        etAddress.setOnEditorActionListener { _, actionId, event ->
+            val enter = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                event.action == KeyEvent.ACTION_DOWN
+            if (actionId == EditorInfo.IME_ACTION_GO || enter) {
+                go()
+                true
+            } else {
+                false
+            }
         }
 
+        findViewById<Button>(R.id.btnReload).setOnClickListener { reload() }
+        findViewById<Button>(R.id.btnBack).setOnClickListener {
+            val w = tabs[current].web
+            if (w.canGoBack()) w.goBack()
+        }
+        findViewById<Button>(R.id.btnForward).setOnClickListener {
+            val w = tabs[current].web
+            if (w.canGoForward()) w.goForward()
+        }
+        findViewById<Button>(R.id.btnHome).setOnClickListener { loadHome(tabs[current].web) }
+        btnTabs.setOnClickListener { showTabs() }
+        findViewById<Button>(R.id.btnMenu).setOnClickListener { showMenu() }
+
         askPermissions()
-        handleIntent(intent)
+        newTab(urlFromIntent(intent), false)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        handleIntent(intent)
+        val url = urlFromIntent(intent)
+        if (url != null) newTab(url, false)
     }
 
     override fun onResume() {
         super.onResume()
-        handler.post(refresher)
+        if (tabs.isNotEmpty()) tabs[current].web.onResume()
     }
 
     override fun onPause() {
         super.onPause()
-        handler.removeCallbacks(refresher)
+        if (tabs.isNotEmpty()) tabs[current].web.onPause()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        for (t in tabs) {
+            (t.web.parent as? ViewGroup)?.removeView(t.web)
+            t.web.destroy()
+        }
+        tabs.clear()
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (customView != null) {
+            hideCustomView()
+            return
+        }
+        val t = tabs[current]
+        if (t.web.canGoBack()) {
+            t.web.goBack()
+        } else if (tabs.size > 1) {
+            closeCurrentTab()
+        } else {
+            super.onBackPressed()
+        }
     }
 
     // ---------- অনুমতি ----------
@@ -110,299 +291,362 @@ class MainActivity : Activity() {
         ) {
             need.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (Build.VERSION.SDK_INT <= 28 &&
-            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!Downloader.hasStoragePermission(this)) {
             need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
     }
 
-    private fun hasStoragePermission(): Boolean {
-        return Build.VERSION.SDK_INT > 28 ||
-            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    // ---------- ট্যাব ----------
+
+    private fun tabOf(view: WebView?): Tab? = tabs.firstOrNull { it.web === view }
+
+    private fun isHome(url: String): Boolean = url.startsWith(StartPage.BASE)
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(incognito: Boolean): WebView {
+        val web = WebView(this)
+        val s = web.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.setSupportZoom(true)
+        s.builtInZoomControls = true
+        s.displayZoomControls = false
+        s.loadWithOverviewMode = true
+        s.useWideViewPort = true
+        s.allowFileAccess = false
+        s.allowContentAccess = false
+        s.setSupportMultipleWindows(false)
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        if (incognito) s.cacheMode = WebSettings.LOAD_NO_CACHE
+        if (desktopOn) s.userAgentString = desktopUa
+
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+
+        web.webViewClient = webClient
+        web.webChromeClient = chromeClient
+        web.setDownloadListener { url, ua, cd, mime, len ->
+            confirmDownload(url, ua, cd, mime, len)
+        }
+        return web
     }
 
-    // ---------- ইনপুট ----------
-
-    private fun handleIntent(i: Intent?) {
-        if (i?.action == Intent.ACTION_SEND) {
-            val text = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
-            val match = Regex("https?://\\S+").find(text)
-            etUrl.setText(match?.value ?: text)
-        }
+    private fun newTab(url: String?, incognito: Boolean) {
+        val web = createWebView(incognito)
+        val tab = Tab(web, incognito)
+        tabs.add(tab)
+        switchTo(tabs.size - 1)
+        if (url == null) loadHome(web) else web.loadUrl(url)
     }
 
-    private fun pasteFromClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = cm.primaryClip
-        if (clip == null || clip.itemCount == 0) {
-            toast("ক্লিপবোর্ডে কিছু নেই")
-            return
-        }
-        val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
-        if (text.isEmpty()) {
-            toast("ক্লিপবোর্ডে কিছু নেই")
+    private fun switchTo(index: Int) {
+        current = index
+        val t = tabs[index]
+        container.removeAllViews()
+        (t.web.parent as? ViewGroup)?.removeView(t.web)
+        container.addView(t.web, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        t.web.onResume()
+        updateAddress(t)
+        progressBar.visibility = View.GONE
+        btnTabs.text = bn("ট্যাব ${tabs.size}")
+        if (nightOn) applyNight(t.web, true)
+    }
+
+    private fun closeCurrentTab() {
+        val i = current
+        val t = tabs.removeAt(i)
+        container.removeView(t.web)
+        t.web.destroy()
+        if (tabs.isEmpty()) {
+            newTab(null, false)
         } else {
-            etUrl.setText(text)
+            switchTo(minOf(i, tabs.size - 1))
         }
     }
 
-    // ---------- ডাউনলোড শুরু ----------
-
-    private fun startDownload(rawUrl: String, rawName: String) {
-        val url = rawUrl.trim()
-        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
-            toast("সঠিক লিংক দিন (http বা https দিয়ে শুরু হতে হবে)")
-            return
-        }
-
-        val host = try {
-            Uri.parse(url).host?.lowercase().orEmpty()
-        } catch (e: Exception) {
-            ""
-        }
-        if (host.isEmpty()) {
-            toast("লিংকটি সঠিক নয়")
-            return
-        }
-        if (blockedHosts.any { host == it || host.endsWith(".$it") }) {
-            toast("এই সাইট থেকে ডাউনলোড সমর্থিত নয়। শুধু সরাসরি ফাইলের লিংক দিন।")
-            return
-        }
-        if (!hasStoragePermission()) {
-            askPermissions()
-            toast("ফাইল সেভ করার অনুমতি দিন, তারপর আবার চেষ্টা করুন")
-            return
-        }
-
-        val guessed = URLUtil.guessFileName(url, null, null)
-        var name = rawName.trim().ifEmpty { guessed }
-        name = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        if (!name.contains('.') && guessed.contains('.')) {
-            name += "." + guessed.substringAfterLast('.')
-        }
-
-        val ext = name.substringAfterLast('.', "").lowercase()
-        val dir = when (ext) {
-            "mp4", "mkv", "webm", "3gp", "avi", "mov" -> Environment.DIRECTORY_MOVIES
-            "mp3", "m4a", "aac", "wav", "ogg", "flac" -> Environment.DIRECTORY_MUSIC
-            "jpg", "jpeg", "png", "gif", "webp" -> Environment.DIRECTORY_PICTURES
-            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt" -> Environment.DIRECTORY_DOCUMENTS
-            else -> Environment.DIRECTORY_DOWNLOADS
-        }
-
-        try {
-            val req = DownloadManager.Request(Uri.parse(url))
-                .setTitle(name)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(true)
-                .setDestinationInExternalPublicDir(dir, "DownloadManagerBD/$name")
-            val id = dm.enqueue(req)
-
-            val ids = loadIds().toMutableList()
-            ids.add(id)
-            saveIds(ids)
-            prefs.edit().putString("url_$id", url).apply()
-
-            etUrl.setText("")
-            etName.setText("")
-            toast("ডাউনলোড শুরু হয়েছে")
-            refresh()
-        } catch (e: Exception) {
-            toast("ডাউনলোড শুরু করা যায়নি। লিংকটি আবার দেখুন।")
-        }
-    }
-
-    // ---------- তালিকা ----------
-
-    private fun loadIds(): List<Long> {
-        val s = prefs.getString("ids", "").orEmpty()
-        return s.split(",").mapNotNull { it.trim().toLongOrNull() }
-    }
-
-    private fun saveIds(ids: List<Long>) {
-        prefs.edit().putString("ids", ids.joinToString(",")).apply()
-    }
-
-    private fun refresh() {
-        val ids = loadIds()
-        items.clear()
-        if (ids.isNotEmpty()) {
-            val found = HashSet<Long>()
-            val cursor = dm.query(DownloadManager.Query().setFilterById(*ids.toLongArray()))
-            cursor?.use { c ->
-                val iId = c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)
-                val iTitle = c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)
-                val iStatus = c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
-                val iDone = c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                val iTotal = c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                while (c.moveToNext()) {
-                    val id = c.getLong(iId)
-                    found.add(id)
-                    items.add(
-                        DlItem(
-                            id = id,
-                            name = c.getString(iTitle) ?: "ফাইল",
-                            status = c.getInt(iStatus),
-                            done = c.getLong(iDone),
-                            total = c.getLong(iTotal),
-                            url = prefs.getString("url_$id", "").orEmpty()
-                        )
-                    )
-                }
-            }
-            items.sortByDescending { it.id }
-
-            val missing = ids.filter { it !in found }
-            if (missing.isNotEmpty()) saveIds(ids - missing.toSet())
-        }
-        adapter.notifyDataSetChanged()
-        tvEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-    }
-
-    private fun showActions(item: DlItem) {
+    private fun showTabs() {
         val labels = ArrayList<String>()
-        val actions = ArrayList<() -> Unit>()
-
-        when (item.status) {
-            DownloadManager.STATUS_SUCCESSFUL -> {
-                labels.add("খুলুন")
-                actions.add { openFile(item.id) }
-                labels.add("তালিকা থেকে সরান (ফাইল থাকবে)")
-                actions.add { removeFromList(item.id) }
-                labels.add("ফাইলসহ মুছে ফেলুন")
-                actions.add {
-                    dm.remove(item.id)
-                    removeFromList(item.id)
-                }
-            }
-            DownloadManager.STATUS_FAILED -> {
-                if (item.url.isNotEmpty()) {
-                    labels.add("আবার চেষ্টা করুন")
-                    actions.add {
-                        dm.remove(item.id)
-                        removeFromList(item.id)
-                        startDownload(item.url, item.name)
-                    }
-                }
-                labels.add("তালিকা থেকে সরান")
-                actions.add {
-                    dm.remove(item.id)
-                    removeFromList(item.id)
-                }
-            }
-            else -> {
-                labels.add("ডাউনলোড বাতিল করুন")
-                actions.add {
-                    dm.remove(item.id)
-                    removeFromList(item.id)
-                }
-            }
+        for ((i, t) in tabs.withIndex()) {
+            val mark = if (i == current) "● " else "   "
+            val inc = if (t.incognito) "[ইনকগনিটো] " else ""
+            labels.add(mark + inc + t.title)
         }
+        labels.add("+ নতুন ট্যাব")
+        labels.add("× বর্তমান ট্যাব বন্ধ করুন")
 
         AlertDialog.Builder(this)
-            .setTitle(item.name)
-            .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
+            .setTitle(bn("ট্যাব (${tabs.size})"))
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which < tabs.size -> switchTo(which)
+                    which == tabs.size -> newTab(null, false)
+                    else -> closeCurrentTab()
+                }
+            }
             .show()
     }
 
-    private fun removeFromList(id: Long) {
-        saveIds(loadIds() - id)
-        prefs.edit().remove("url_$id").apply()
-        refresh()
+    // ---------- ঠিকানা ও নেভিগেশন ----------
+
+    private fun updateAddress(tab: Tab) {
+        if (!etAddress.hasFocus()) etAddress.setText(tab.url)
     }
 
-    private fun openFile(id: Long) {
-        val uri = dm.getUriForDownloadedFile(id)
-        if (uri == null) {
-            toast("ফাইলটি পাওয়া যায়নি")
+    private fun normalize(input: String): String {
+        val s = input.trim()
+        return when {
+            s.startsWith("http://") || s.startsWith("https://") -> s
+            s.contains(' ') || !s.contains('.') -> "https://www.google.com/search?q=" + Uri.encode(s)
+            else -> "https://$s"
+        }
+    }
+
+    private fun go() {
+        val input = etAddress.text.toString().trim()
+        if (input.isEmpty()) return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(etAddress.windowToken, 0)
+        etAddress.clearFocus()
+        tabs[current].web.loadUrl(normalize(input))
+    }
+
+    private fun reload() {
+        val t = tabs[current]
+        val shown = t.web.url ?: ""
+        if (t.url.isNotEmpty() && !shown.startsWith("http")) {
+            t.web.loadUrl(t.url)
+        } else {
+            t.web.reload()
+        }
+    }
+
+    private fun loadHome(web: WebView) {
+        web.loadDataWithBaseURL(StartPage.BASE, StartPage.HTML, "text/html", "utf-8", null)
+    }
+
+    private fun urlFromIntent(i: Intent?): String? {
+        return when (i?.action) {
+            Intent.ACTION_VIEW -> i?.dataString?.takeIf { it.startsWith("http") }
+            Intent.ACTION_SEND -> i?.getStringExtra(Intent.EXTRA_TEXT)?.let { t ->
+                Regex("https?://\\S+").find(t)?.value ?: normalize(t)
+            }
+            else -> null
+        }
+    }
+
+    private fun hideCustomView() {
+        val v = customView ?: return
+        fullscreen.removeView(v)
+        fullscreen.visibility = View.GONE
+        customCallback?.onCustomViewHidden()
+        customView = null
+        customCallback = null
+        setImmersive(false)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setImmersive(on: Boolean) {
+        window.decorView.systemUiVisibility = if (on) {
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        } else {
+            View.SYSTEM_UI_FLAG_VISIBLE
+        }
+    }
+
+    // ---------- নাইট মোড ----------
+
+    private fun applyNight(web: WebView, on: Boolean) {
+        web.evaluateJavascript(if (on) nightOnJs else nightOffJs, null)
+    }
+
+    // ---------- ডাউনলোড ----------
+
+    private fun confirmDownload(url: String, ua: String?, cd: String?, mime: String?, len: Long) {
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+            toast("এই ধরনের ডাউনলোড সমর্থিত নয়")
             return
         }
-        val mime = dm.getMimeTypeForDownloadedFile(id) ?: "*/*"
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            startActivity(intent)
-        } catch (e: ActivityNotFoundException) {
-            toast("এই ফাইল খোলার মতো অ্যাপ নেই")
+        val name = URLUtil.guessFileName(url, cd, mime)
+        val size = if (len > 0) "\nসাইজ: " + sizeText(len) else ""
+
+        AlertDialog.Builder(this)
+            .setTitle("ডাউনলোড করবেন?")
+            .setMessage(name + size)
+            .setPositiveButton("ডাউনলোড") { _, _ ->
+                val cookie = CookieManager.getInstance().getCookie(url)
+                val err = Downloader.start(this, url, name, ua, cookie, tabs[current].url)
+                if (err != null) {
+                    toast(err)
+                    if (!Downloader.hasStoragePermission(this)) askPermissions()
+                } else {
+                    toast("ডাউনলোড শুরু হয়েছে। মেনু থেকে \"আমার ডাউনলোড\" দেখুন।")
+                }
+            }
+            .setNegativeButton("বাতিল", null)
+            .show()
+    }
+
+    // ---------- মেনু ----------
+
+    private fun onOff(b: Boolean) = if (b) "চালু" else "বন্ধ"
+
+    private fun showMenu() {
+        val labels = arrayOf(
+            "নতুন ট্যাব",
+            "নতুন ইনকগনিটো ট্যাব (হিস্ট্রি সেভ হয় না)",
+            "এই পেজ বুকমার্ক করুন",
+            "বুকমার্ক তালিকা",
+            "হিস্ট্রি",
+            "আমার ডাউনলোড",
+            "নাইট মোড: " + onOff(nightOn),
+            "ডেস্কটপ সাইট: " + onOff(desktopOn),
+            "বিজ্ঞাপন আটকানো: " + onOff(adblockOn),
+            "পেজ শেয়ার করুন",
+            "ব্রাউজিং ডাটা মুছুন"
+        )
+        AlertDialog.Builder(this)
+            .setItems(labels) { _, which ->
+                when (which) {
+                    0 -> newTab(null, false)
+                    1 -> newTab(null, true)
+                    2 -> addBookmark()
+                    3 -> showEntries("বুকমার্ক (মুছতে চেপে ধরুন)", "bookmarks")
+                    4 -> showEntries("হিস্ট্রি (মুছতে চেপে ধরুন)", "history")
+                    5 -> startActivity(Intent(this, DownloadsActivity::class.java))
+                    6 -> toggleNight()
+                    7 -> toggleDesktop()
+                    8 -> toggleAdblock()
+                    9 -> sharePage()
+                    10 -> confirmClearData()
+                }
+            }
+            .show()
+    }
+
+    private fun addBookmark() {
+        val t = tabs[current]
+        if (t.url.isEmpty()) {
+            toast("এই পেজ বুকমার্ক করা যাবে না")
+            return
         }
+        if (Store.addBookmark(this, t.title, t.url)) {
+            toast("বুকমার্ক করা হয়েছে")
+        } else {
+            toast("এটা আগেই বুকমার্ক করা আছে")
+        }
+    }
+
+    private fun toggleNight() {
+        nightOn = !nightOn
+        Store.setBool(this, "night", nightOn)
+        applyNight(tabs[current].web, nightOn)
+        toast("নাইট মোড " + onOff(nightOn))
+    }
+
+    private fun toggleDesktop() {
+        desktopOn = !desktopOn
+        Store.setBool(this, "desktop", desktopOn)
+        for (t in tabs) {
+            t.web.settings.userAgentString = if (desktopOn) desktopUa else null
+        }
+        reload()
+        toast("ডেস্কটপ সাইট " + onOff(desktopOn))
+    }
+
+    private fun toggleAdblock() {
+        adblockOn = !adblockOn
+        Store.setBool(this, "adblock", adblockOn)
+        reload()
+        toast("বিজ্ঞাপন আটকানো " + onOff(adblockOn))
+    }
+
+    private fun sharePage() {
+        val t = tabs[current]
+        if (t.url.isEmpty()) {
+            toast("শেয়ার করার মতো পেজ নেই")
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, t.url)
+        startActivity(Intent.createChooser(send, "শেয়ার করুন"))
+    }
+
+    private fun confirmClearData() {
+        AlertDialog.Builder(this)
+            .setTitle("ব্রাউজিং ডাটা মুছবেন?")
+            .setMessage("হিস্ট্রি, ক্যাশ ও কুকি মুছে যাবে। সাইটগুলোতে আবার লগইন করতে হবে। বুকমার্ক থাকবে।")
+            .setPositiveButton("মুছুন") { _, _ ->
+                for (t in tabs) {
+                    t.web.clearCache(true)
+                    t.web.clearHistory()
+                }
+                CookieManager.getInstance().removeAllCookies(null)
+                WebStorage.getInstance().deleteAllData()
+                Store.clearHistory(this)
+                toast("ব্রাউজিং ডাটা মুছে ফেলা হয়েছে")
+            }
+            .setNegativeButton("বাতিল", null)
+            .show()
+    }
+
+    private fun showEntries(title: String, key: String) {
+        val list = Store.loadList(this, key)
+        if (list.isEmpty()) {
+            toast("এখনো কিছু নেই")
+            return
+        }
+        val lv = ListView(this)
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = list.size
+            override fun getItem(position: Int) = list[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                val v = convertView ?: LayoutInflater.from(this@MainActivity)
+                    .inflate(android.R.layout.simple_list_item_2, parent, false)
+                val e = list[position]
+                val t1 = v.findViewById<TextView>(android.R.id.text1)
+                val t2 = v.findViewById<TextView>(android.R.id.text2)
+                t1.text = e.title.ifBlank { e.url }
+                t1.maxLines = 1
+                t2.text = e.url
+                t2.maxLines = 1
+                return v
+            }
+        }
+        lv.adapter = adapter
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(lv)
+            .setNegativeButton("বন্ধ", null)
+        if (key == "history") {
+            builder.setNeutralButton("সব মুছুন") { _, _ ->
+                Store.clearHistory(this)
+                toast("হিস্ট্রি মুছে ফেলা হয়েছে")
+            }
+        }
+        val dlg = builder.create()
+
+        lv.setOnItemClickListener { _, _, pos, _ ->
+            dlg.dismiss()
+            tabs[current].web.loadUrl(list[pos].url)
+        }
+        lv.setOnItemLongClickListener { _, _, pos, _ ->
+            list.removeAt(pos)
+            Store.saveList(this, key, list)
+            adapter.notifyDataSetChanged()
+            if (list.isEmpty()) dlg.dismiss()
+            true
+        }
+        dlg.show()
     }
 
     // ---------- সাহায্যকারী ----------
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-
-    private fun bn(s: String): String {
-        val sb = StringBuilder()
-        for (ch in s) {
-            if (ch in '0'..'9') sb.append('০' + (ch - '0')) else sb.append(ch)
-        }
-        return sb.toString()
-    }
-
-    private fun sizeText(bytes: Long): String {
-        val kb = bytes / 1024.0
-        val mb = kb / 1024.0
-        val gb = mb / 1024.0
-        val s = when {
-            gb >= 1.0 -> String.format(Locale.US, "%.2f জিবি", gb)
-            mb >= 1.0 -> String.format(Locale.US, "%.1f এমবি", mb)
-            else -> String.format(Locale.US, "%.0f কেবি", kb)
-        }
-        return bn(s)
-    }
-
-    private fun statusText(it: DlItem): String = when (it.status) {
-        DownloadManager.STATUS_PENDING -> "অপেক্ষায় আছে…"
-        DownloadManager.STATUS_RUNNING -> {
-            if (it.total > 0) {
-                val pct = (it.done * 100 / it.total).toInt()
-                bn("ডাউনলোড হচ্ছে • $pct% (") + sizeText(it.done) + " / " + sizeText(it.total) + ")"
-            } else {
-                "ডাউনলোড হচ্ছে • " + sizeText(it.done)
-            }
-        }
-        DownloadManager.STATUS_PAUSED -> "থেমে আছে • নেটওয়ার্কের জন্য অপেক্ষা"
-        DownloadManager.STATUS_SUCCESSFUL -> "সম্পন্ন • " + sizeText(it.total) + " • খুলতে চাপুন"
-        DownloadManager.STATUS_FAILED -> "ব্যর্থ হয়েছে • আবার চেষ্টা করতে চাপুন"
-        else -> ""
-    }
-
-    // ---------- অ্যাডাপ্টার ----------
-
-    private inner class ItemAdapter : BaseAdapter() {
-        override fun getCount() = items.size
-        override fun getItem(position: Int) = items[position]
-        override fun getItemId(position: Int) = items[position].id
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val v = convertView
-                ?: LayoutInflater.from(this@MainActivity).inflate(R.layout.item_download, parent, false)
-            val item = items[position]
-
-            v.findViewById<TextView>(R.id.tvName).text = item.name
-            v.findViewById<TextView>(R.id.tvStatus).text = statusText(item)
-
-            val bar = v.findViewById<ProgressBar>(R.id.progress)
-            when {
-                item.status == DownloadManager.STATUS_SUCCESSFUL -> {
-                    bar.isIndeterminate = false
-                    bar.progress = 100
-                }
-                item.total > 0 -> {
-                    bar.isIndeterminate = false
-                    bar.progress = (item.done * 100 / item.total).toInt()
-                }
-                item.status == DownloadManager.STATUS_FAILED -> {
-                    bar.isIndeterminate = false
-                    bar.progress = 0
-                }
-                else -> bar.isIndeterminate = true
-            }
-            return v
-        }
-    }
 }

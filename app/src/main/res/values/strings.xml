@@ -1,11 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ডাউনলোড ম্যানেজার</string>
-    <string name="tagline">সরাসরি লিংক থেকে সহজ ডাউনলোড</string>
+    <string name="app_name">ডাউনলোড ব্রাউজার</string>
+
+    <!-- ব্রাউজার -->
+    <string name="hint_address">সার্চ করুন বা ঠিকানা লিখুন</string>
+    <string name="btn_reload">রিলোড</string>
+    <string name="nav_back">পিছনে</string>
+    <string name="nav_forward">সামনে</string>
+    <string name="nav_home">হোম</string>
+    <string name="nav_tabs">ট্যাব</string>
+    <string name="nav_menu">মেনু</string>
+
+    <!-- ডাউনলোড -->
+    <string name="dl_title">আমার ডাউনলোড</string>
+    <string name="dl_tagline">ব্রাউজারে ফিরতে পিছনের বোতাম চাপুন</string>
     <string name="hint_url">ডাউনলোড লিংক এখানে দিন (https://...)</string>
     <string name="hint_name">ফাইলের নাম (না দিলে নিজে ঠিক হবে)</string>
     <string name="btn_paste">পেস্ট</string>
     <string name="btn_start">ডাউনলোড শুরু করুন</string>
-    <string name="list_title">আমার ডাউনলোড</string>
-    <string name="empty_list">এখনো কোনো ডাউনলোড নেই।\nউপরে লিংক দিয়ে শুরু করুন।</string>
+    <string name="list_title">ডাউনলোডের তালিকা</string>
+    <string name="empty_list">এখনো কোনো ডাউনলোড নেই।\nউপরে লিংক দিয়ে শুরু করুন,\nঅথবা ব্রাউজারে কোনো ফাইলে চাপুন।</string>
 </resources>
